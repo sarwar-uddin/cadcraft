@@ -295,14 +295,34 @@ pub fn nesting_depths(loops: &[&[Vec2]]) -> Vec<usize> {
         .collect()
 }
 
-/// Vertices up to which a loop's filled area is added up slab by slab, which takes a pass over the
-/// loop for each of them.
+/// Vertices up to which a loop is looked over for edges that cross and its filled area is added up:
+/// both take a pass over the loop for each of them.
 const MAX_SLAB_VERTICES: usize = 256;
+/// Crossings of a loop with itself that are taken into account.
+const MAX_SELF_CROSSINGS: usize = 1024;
+
+/// The heights between which a loop's width changes evenly, in order: those of its vertices and, up
+/// to [`MAX_SLAB_VERTICES`], those where its edges cross.
+fn slab_heights(l: &[Vec2]) -> Vec<f64> {
+    let mut ys: Vec<f64> = l.iter().map(|p| p.y).collect();
+    if l.len() <= MAX_SLAB_VERTICES {
+        let edges: Vec<(Vec2, Vec2)> = l.iter().copied().zip(l.iter().copied().cycle().skip(1)).collect();
+        let crossing = |(a, b): (Vec2, Vec2), (c, d): (Vec2, Vec2)| {
+            let (from, to) = ((d - c).cross(a - c), (d - c).cross(b - c));
+            let apart = |p: f64, q: f64| (p < 0.0 && q > 0.0) || (p > 0.0 && q < 0.0);
+            (apart(from, to) && apart((b - a).cross(c - a), (b - a).cross(d - a))).then(|| a.y + (b.y - a.y) * (from / (from - to)))
+        };
+        let pairs = edges.iter().enumerate().flat_map(|(i, e)| edges.iter().skip(i + 1).map(move |f| (*e, *f)));
+        ys.extend(pairs.filter_map(|(e, f)| crossing(e, f)).filter(|y| y.is_finite()).take(MAX_SELF_CROSSINGS));
+    }
+    ys.sort_by(f64::total_cmp);
+    ys
+}
 
 /// The area a loop fills, to rank loops by. The net area is that for a loop that doesn't cross
-/// itself, but the lobes of one that does cancel out in it. So the widths inside the loop are added
-/// up between each two neighbouring vertex heights, a quarter of the way in from both: exact unless
-/// edges cross in between, and then still not cancelled. A longer loop goes by its net area.
+/// itself, but the lobes of one that does cancel out in it. So the widths inside the loop halfway
+/// between each two neighbouring [`slab_heights`] are added up. A loop of more than
+/// [`MAX_SLAB_VERTICES`] goes by its net area.
 fn filled_area(l: &[Vec2]) -> f64 {
     let Some(&origin) = l.first() else { return 0.0 };
     if l.len() > MAX_SLAB_VERTICES {
@@ -310,23 +330,20 @@ fn filled_area(l: &[Vec2]) -> f64 {
     }
     let l: Vec<Vec2> = l.iter().map(|p| *p - origin).collect();
     let width = |y: f64| crossings(std::slice::from_ref(&l), y).as_chunks::<2>().0.iter().map(|[x0, x1]| x1 - x0).sum::<f64>();
-    let mut ys: Vec<f64> = l.iter().map(|p| p.y).collect();
-    ys.sort_by(f64::total_cmp);
-    ys.dedup();
-    ys.windows(2).map(|w| (w[1] - w[0], w[0])).map(|(gap, lo)| gap * 0.5 * (width(lo + gap * 0.25) + width(lo + gap * 0.75))).sum()
+    let ys = slab_heights(&l);
+    ys.iter().zip(ys.iter().skip(1)).filter(|(lo, hi)| hi > lo).map(|(lo, hi)| (hi - lo) * width(lo + (hi - lo) * 0.5)).sum()
 }
 
 /// Heights tried for a point inside a loop, so that a loop of many vertices stays cheap.
 const MAX_PROBE_HEIGHTS: usize = 32;
 
 /// A point inside a loop and away from its edges: the middle of the widest part of the loop on a
-/// horizontal line halfway between two neighbouring vertex heights. Of the largest gaps between
+/// horizontal line halfway between two neighbouring [`slab_heights`]. Of the largest gaps between
 /// heights, the one with the most room both ways is taken: a spike that runs out and back along one
 /// line can be the tallest part of a loop, and has no inside. The loop is given about a point of its
 /// own, so that the middles don't round onto an edge.
 fn interior_point(l: &[Vec2]) -> Option<Vec2> {
-    let mut ys: Vec<f64> = l.iter().map(|p| p.y).collect();
-    ys.sort_by(f64::total_cmp);
+    let ys = slab_heights(l);
     let mut gaps: Vec<(f64, f64)> = ys.iter().zip(ys.iter().skip(1)).map(|(lo, hi)| (hi - lo, *lo)).collect();
     gaps.sort_by(|(a, _), (b, _)| b.total_cmp(a));
     let mut best: Option<(f64, Vec2)> = None;
@@ -974,6 +991,14 @@ mod role_dedup_tests {
         assert_eq!(nesting_depths(&[&bowtie, &square]), [1, 0], "a bowtie as wide and high as the square around it");
         let diamond = pts(&[(5.0, 0.0), (10.0, 5.0), (5.0, 10.0), (0.0, 5.0)]);
         assert_eq!(nesting_depths(&[&diamond, &square]), [1, 0], "a diamond through the middles of a square's sides");
+        // Both lobes of an hourglass are inside: halfway up, where they meet, it has no width.
+        let around = pts(&[(-1.0, -1.0), (11.0, -1.0), (11.0, 11.0), (-1.0, 11.0)]);
+        let hourglass = pts(&[(0.0, 0.0), (10.0, 10.0), (0.0, 10.0), (10.0, 0.0)]);
+        assert_eq!(nesting_depths(&[&around, &hourglass]), [0, 1], "an hourglass in a square");
+        // An island that nearly fills one lobe: the lobes' areas have to be right to tell which is the larger.
+        let lobes = pts(&[(0.0, 0.0), (120.0, 4.0), (0.0, 4.0), (40.0, 0.0)]);
+        let filling = pts(&[(1.0, 3.9375), (118.0, 3.9375), (30.0, 1.0625)]);
+        assert_eq!(nesting_depths(&[&lobes, &filling]), [0, 1], "an island that nearly fills a lobe");
         // A spike out past the outer loop and back makes the island's box the larger one, but fills nothing.
         let long_spike = pts(&[(2.0, 2.0), (8.0, 2.0), (8.0, 8.0), (8.0, 100.0), (8.0, 8.0), (2.0, 8.0)]);
         assert_eq!(nesting_depths(&[&square, &long_spike]), [0, 1], "an island with a spike past the outer loop");
